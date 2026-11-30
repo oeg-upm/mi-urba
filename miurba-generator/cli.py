@@ -43,7 +43,6 @@ El comando `merge` repite solo la fusión.
 
 import argparse
 import logging
-import random
 import sys
 from pathlib import Path
 
@@ -52,6 +51,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from src.config import (get_config, get_generation_config, get_model_params,
                         get_paths, get_logging_config)
+from src import contracts, prompt_loader
 from src.llm import LLMClient
 from src.pipeline import generate_dataset, merge_outputs
 
@@ -84,6 +84,7 @@ def cmd_generate(args):
     validate_taxonomy(config)
     validate_element_subcategories(config)
     validate_expression_sections()
+    contracts.check_schemas()
 
     plan = _generation_plan(gen_cfg)
     output_dir = gen_cfg["default_output_dir"]
@@ -120,8 +121,8 @@ def cmd_generate(args):
             extra_params=v_cfg.get("extra_params", {}),
         )
 
-    if gen_cfg["seed"] is not None:
-        random.seed(gen_cfg["seed"])
+    # Sampling determinism comes from a per-record stream derived from
+    # (seed, record id), so no global seeding is needed here.
 
     print("miUrba — Generation (config-only)")
     print("=" * 60)
@@ -139,6 +140,13 @@ def cmd_generate(args):
     id_offset = gen_cfg["start_id"] - 1
 
     for model_name, count in plan:
+        if gen_cfg.get("validate") and gen_cfg.get("validator") == model_name:
+            if not gen_cfg.get("allow_self_judge"):
+                raise ValueError(
+                    f"generation.validator={model_name!r} is the generator of this batch: "
+                    f"a model should not judge its own output "
+                    f"(set generation.allow_self_judge: true to override)")
+            print(f"  ⚠ self-judging enabled: {model_name!r} validates its own output")
         model_cfg = get_model_params(model_name, config)
         model_dir = f"{output_dir}/{model_name}"
 
@@ -176,6 +184,14 @@ def cmd_generate(args):
             max_validation_retries=gen_cfg["max_validation_retries"],
             validator_client=validator_client,
             num_workers=gen_cfg["workers"],
+            seed=gen_cfg["seed"],
+            provenance={
+                "model": model_name,
+                "model_id": model_cfg["model"],
+                "seed": gen_cfg["seed"],
+                "config_hash": contracts.config_hash(config),
+                "prompt_fingerprints": prompt_loader.fingerprint_all(),
+            },
         )
 
         stats["model"] = model_name
@@ -209,6 +225,10 @@ def cmd_generate(args):
               f"(load waits: {validator_client._stats['load_waits']})")
     print("=" * 60)
 
+    # Exit code reflects the outcome: 1 when the run produced nothing.
+    if sum(s["generated"] for s in all_stats) == 0:
+        sys.exit(1)
+
 
 def _merge(config, output_dir: str | None = None) -> dict:
     """Merge per-model outputs into <output_dir>/<raw_subdir>/."""
@@ -236,7 +256,11 @@ def _merge(config, output_dir: str | None = None) -> dict:
 def cmd_merge(args):
     """Merge per-model outputs into the shared raw dir (config-only)."""
     config = get_config(args.config)
-    _merge(config)
+    try:
+        _merge(config)
+    except FileNotFoundError as e:
+        print(f"Nothing to merge: {e}")
+        sys.exit(2)
 
 
 def main():

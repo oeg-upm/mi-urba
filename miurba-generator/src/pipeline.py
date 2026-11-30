@@ -15,13 +15,16 @@ The LLM produces ONLY user_text + timestamp.
 
 import json
 import logging
+import os
 import random
+import sys
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from . import config as cfg
+from . import contracts
 from .llm import LLMClient
 from .prompt_loader import render as _render_prompt
 from .prompts import build_generation_prompt, build_validation_prompt
@@ -34,6 +37,191 @@ from .sampling import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _now_iso() -> str:
+    """UTC timestamp for provenance records."""
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _read_jsonl_ids(path: Path, key: str = "id") -> list[str]:
+    """Read the ids of a JSONL file, tolerating truncated or corrupt lines.
+
+    A run killed mid-write can leave a partial line; a corrupt line must not
+    break the resume pass, it is skipped with a warning.
+    """
+    ids: list[str] = []
+    if not path.exists():
+        return ids
+    with open(path, encoding="utf-8") as f:
+        for number, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                logger.warning(f"{path.name}:{number} unreadable line, skipped")
+                continue
+            if not isinstance(record, dict):
+                logger.warning(f"{path.name}:{number} line is not a JSON object, skipped")
+                continue
+            ids.append(str(record.get(key, "")))
+    return ids
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Write a text file through a temp file + atomic replace."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _read_manifest(path: Path) -> dict:
+    """Read an existing campaign manifest, or start a new one."""
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            logger.warning(f"manifest at {path} is unreadable, starting a new one")
+    return {}
+
+
+def _code_version() -> str:
+    """Git commit of the running code, when available."""
+    import subprocess
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).resolve().parent, capture_output=True,
+            text=True, timeout=5).stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _write_jsonl_atomic(path: Path, records: list[dict]) -> None:
+    """Write a JSONL file through a temp file + atomic replace."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        for record in records:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _filter_jsonl(path: Path, keep: set[str], key: str) -> int:
+    """Rewrite a JSONL file keeping only the given ids; return how many lines went.
+
+    Truncated or non-object lines are dropped too, and the file is always
+    rewritten when anything was discarded: a file left without its final
+    newline would make the next append glue a record onto the corrupt line.
+    """
+    if not path.exists():
+        return 0
+    kept: list[dict] = []
+    seen: set[str] = set()
+    discarded = 0
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                discarded += 1
+                logger.warning(f"{path.name}: unreadable line, dropped")
+                continue
+            if not isinstance(record, dict):
+                discarded += 1
+                logger.warning(f"{path.name}: line is not a JSON object, dropped")
+                continue
+            record_id = str(record.get(key, ""))
+            if record_id not in keep:
+                discarded += 1
+                continue
+            if record_id in seen:
+                discarded += 1
+                logger.warning(f"{path.name}: duplicate {key} {record_id}, dropped")
+                continue
+            seen.add(record_id)
+            kept.append(record)
+    # Rewrite when anything was dropped *or* when the file does not end with a
+    # newline: a tail cut exactly after a valid object still parses, and the
+    # next append would glue a record onto it.
+    needs_newline = False
+    if path.stat().st_size:
+        with open(path, "rb") as f:
+            f.seek(-1, os.SEEK_END)
+            needs_newline = f.read(1) != b"\n"
+    if discarded or needs_newline:
+        _write_jsonl_atomic(path, kept)
+    return discarded
+
+
+def _record_rng(seed: int | None, record_id: str) -> "random.Random | None":
+    """Independent random stream per record, derived from the campaign seed.
+
+    Deriving the stream from (seed, id) makes the scenario of a record depend
+    only on the campaign seed and the record id: reproducible with any number of
+    workers, in any order, and stable across resume passes.
+    """
+    if seed is None:
+        return None
+    return random.Random(f"{seed}:{record_id}")
+
+
+def reconcile_outputs(raw_path: Path, ground_truth_path: Path,
+                      metadata_path: Path) -> set[str]:
+    """Keep only the records written to all three files; repair the rest.
+
+    `complaints`/`ground_truth`/`metadata` are three separate appends, so a
+    process killed between them leaves a record without ground truth. Those
+    ids are removed from every file so a later resume regenerates them.
+    """
+    complaint_ids = _read_jsonl_ids(raw_path, "id")
+    gt_ids = _read_jsonl_ids(ground_truth_path, "complaint_id")
+    meta_ids = _read_jsonl_ids(metadata_path, "complaint_id")
+    complete = set(complaint_ids) & set(gt_ids) & set(meta_ids)
+    dropped = {
+        "complaints": _filter_jsonl(raw_path, complete, "id"),
+        "ground_truth": _filter_jsonl(ground_truth_path, complete, "complaint_id"),
+        "metadata": _filter_jsonl(metadata_path, complete, "complaint_id"),
+    }
+    dropped = {k: v for k, v in dropped.items() if v}
+    if dropped:
+        logger.warning(f"Dropped incomplete records to keep the corpus consistent: {dropped}")
+    return complete
+
+
+def normalize_timestamp(value: str) -> str | None:
+    """Return the timestamp as canonical ISO 8601, or None if unparseable.
+
+    Models emit offsets as `+0000`, `+00:00` or `Z`, so the value is normalised
+    before parsing (this also keeps the code valid on Python 3.10, where
+    `fromisoformat` accepts neither `Z` nor `+0000`). A naive value is assumed
+    to be UTC; a record whose timestamp cannot be parsed is rejected, because
+    the corpus contract requires a real date-time.
+    """
+    from datetime import datetime, timezone
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    text = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", text)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.isoformat()
 
 
 # ── Validation (2-stage) ──────────────────────────────────────────────
@@ -74,7 +262,7 @@ def hygiene_failures(user_text: str) -> list[str]:
     return fails
 
 
-def _judge_failure_kind(exc: Exception, response) -> str:
+def _judge_failure_kind(exc: Exception) -> str:
     """Classify why a judge call produced no usable verdict (for diagnosis)."""
     if isinstance(exc, json.JSONDecodeError) or isinstance(exc, ValueError):
         return "unparseable"
@@ -138,7 +326,7 @@ def _call_judge(client, messages, diagnostics: list, max_attempts: int = 2):
             last_exc = e
             diagnostics.append({
                 "attempt": attempt,
-                "kind": _judge_failure_kind(e, response),
+                "kind": _judge_failure_kind(e),
                 "error": str(e)[:200],
                 "raw": _judge_raw_snippet(client, response),
                 **_response_facts(response),
@@ -150,7 +338,7 @@ def _call_judge(client, messages, diagnostics: list, max_attempts: int = 2):
     raise last_exc
 
 
-def validate_complaint(client: LLMClient, user_text: str, problems: list[dict]) -> tuple[bool, list[str], bool]:
+def validate_complaint(client: LLMClient, user_text: str, problems: list[dict]) -> tuple[bool, list[str], bool, dict]:
     """Validate that user_text faithfully describes the scenario.
 
     Fail-closed: a validation error (LLM call, malformed JSON) returns
@@ -212,9 +400,9 @@ def validate_complaint(client: LLMClient, user_text: str, problems: list[dict]) 
         return is_valid, issues, False, data
     except Exception as e:
         logger.warning(f"Validation call failed: {e}, assuming INVALID (fail-closed)")
-        return False, [f"judge_error:{_judge_failure_kind(e, None)}"], True, {
+        return False, [f"judge_error:{_judge_failure_kind(e)}"], True, {
             "error": str(e)[:200],
-            "error_kind": _judge_failure_kind(e, None),
+            "error_kind": _judge_failure_kind(e),
             "_diagnostics": diagnostics,
         }
 
@@ -231,33 +419,45 @@ def generate_complaint(
     validation_log: list | None = None,
     reject_sink=None,
     conversation_sink=None,
-) -> tuple[dict, dict] | None:
+    provenance: dict | None = None,
+    rng: random.Random | None = None,
+) -> tuple[dict, dict, dict] | None:
     """
     Generate a single raw complaint record.
+
+    `rng` is the record's own random stream: when the campaign is seeded, every
+    record derives one from (seed, record_id), so the sampled scenario does not
+    depend on the order of the records, the number of workers or how many
+    retries earlier records consumed. None falls back to the global module RNG.
 
     Returns:
         Tuple of (complaint_dict, ground_truth, metadata) or None on failure.
     """
     if scenario is None:
-        scenario = sample_scenario()
+        scenario = sample_scenario(rng)
 
+    # Provenance defaults: the CLI always passes the real values; direct callers
+    # (tests, scripts) get a complete but empty record so the contract still holds.
+    provenance = {"model": "", "model_id": "", "seed": None,
+                  "config_hash": "", "prompt_fingerprints": {},
+                  **(provenance or {})}
     if validate and validator_client is None:
         raise ValueError(
             "validate=True requires an explicit judge client "
             "(generation.validator); the generator is never its own judge"
         )
 
-    community = sample_community()
-    persona = sample_persona()
-    modifier = sample_modifier()
+    community = sample_community(rng)
+    persona = sample_persona(rng)
+    modifier = sample_modifier(rng)
 
     # Multi-problem?
-    if should_be_multi_problem():
-        n_problems = random.choices([2, 3], weights=[0.75, 0.25], k=1)[0]
+    if should_be_multi_problem(rng):
+        n_problems = (rng or random).choices([2, 3], weights=[0.75, 0.25], k=1)[0]
     else:
         n_problems = 1
 
-    problems = [scenario] + [sample_scenario() for _ in range(n_problems - 1)]
+    problems = [scenario] + [sample_scenario(rng) for _ in range(n_problems - 1)]
 
     # Build prompt and call LLM (text only: user_text + timestamp)
     messages = build_generation_prompt(
@@ -304,7 +504,7 @@ def generate_complaint(
         return None
 
     user_text = data.get("user_text", "")
-    timestamp = data.get("timestamp", "")
+    timestamp = normalize_timestamp(data.get("timestamp", "")) or ""
 
     if not user_text:
         logger.warning(f"[{record_id}] No user_text in LLM output")
@@ -315,13 +515,26 @@ def generate_complaint(
                          "last_text": str(data)[:2000], "timestamp": ""})
         return None
 
+    if not timestamp:
+        logger.warning(f"[{record_id}] Missing or unparseable timestamp")
+        if reject_sink is not None:
+            reject_sink({"id": record_id, "stage": "contract",
+                         "reason": "schema_violation",
+                         "detail": "timestamp: missing or unparseable date-time",
+                         "attempts": 1, "scenario": problems,
+                         "last_text": user_text, "timestamp": ""})
+        return None
+
     # Single acceptance gate. The FIRST generation and EVERY regeneration are
     # validated identically, in the same order: (1) deterministic leak/artefact
     # check, (2) semantic judge. A candidate that fails either one is
     # regenerated from the same scenario; the record is written only if some
     # candidate passes both. If the budget is exhausted the record is
-    # DISCARDED (never written) and the resume pass retries it later with a
-    # fresh scenario. A judge that cannot be reached never counts as approval.
+    # DISCARDED (never written) and a later resume retries it. Note that with a
+    # fixed `seed` the retry samples the same scenario, because the stream is
+    # derived from (seed, record_id); approaching the record with a different id
+    # or without a seed is what changes it. A judge that cannot be reached never
+    # counts as approval.
     judge = validator_client
     if validate and judge is None:
         raise ValueError(
@@ -404,7 +617,7 @@ def generate_complaint(
                 logger.warning(f"[{record_id}] regeneration produced no user_text")
                 break
             user_text = regen_text
-            timestamp = data.get("timestamp", timestamp)
+            timestamp = normalize_timestamp(data.get("timestamp", "")) or timestamp
         except (RuntimeError, json.JSONDecodeError) as e:
             logger.error(f"[{record_id}] regeneration LLM call failed: {e}")
             break
@@ -461,7 +674,26 @@ def generate_complaint(
         "persona": persona["id"] if persona else None,
         "modifier": modifier["id"] if modifier else None,
         "community": community,
+        "provenance": {**provenance, "generated_at": _now_iso()},
     }
+
+    # Output contract: a record that does not conform to the published schemas
+    # is rejected (and audited) instead of entering the corpus.
+    violations = contracts.validate_record(complaint, ground_truth, metadata)
+    if violations:
+        logger.error(f"[{record_id}] contract violations: {'; '.join(violations)}")
+        if reject_sink is not None:
+            reject_sink({
+                "id": record_id,
+                "stage": "contract",
+                "reason": "schema_violation",
+                "detail": "; ".join(violations)[:2000],
+                "attempts": len(transcript),
+                "scenario": problems,
+                "last_text": user_text,
+                "timestamp": timestamp,
+            })
+        return None
 
     if conversation_sink is not None:
         conversation_sink({"id": record_id, "accepted": True, "scenario": problems,
@@ -487,6 +719,8 @@ def generate_dataset(
     max_validation_retries: int = 3,
     validator_client: LLMClient | None = None,
     num_workers: int = 1,
+    provenance: dict | None = None,
+    seed: int | None = None,
 ) -> dict:
     """
     Generate raw complaint dataset.
@@ -508,15 +742,15 @@ def generate_dataset(
                 f.write_text("")
                 logger.info(f"Start fresh: truncated {f}")
 
-    # Find already generated IDs for resume
-    existing_ids = set()
-    if resume and raw_path.exists():
-        with open(raw_path) as f:
-            for line in f:
-                if line.strip():
-                    rec = json.loads(line)
-                    existing_ids.add(rec.get("id", ""))
-        logger.info(f"Resuming: {len(existing_ids)} records already exist")
+    # Resume: only ids complete in all three files count as done. A record
+    # written to complaints but not to ground_truth/metadata (process killed
+    # between appends) is dropped from the files and regenerated, so the corpus
+    # never carries a half-written record.
+    existing_ids: set[str] = set()
+    if resume:
+        existing_ids = reconcile_outputs(raw_path, ground_truth_path, metadata_path)
+        if existing_ids:
+            logger.info(f"Resuming: {len(existing_ids)} complete records already exist")
 
     generated = 0
     failed = 0
@@ -543,6 +777,22 @@ def generate_dataset(
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     def _generate_and_write(record_id: str) -> bool:
+        """Generate one record and append it to the JSONL files (thread-safe).
+
+        Any unexpected failure is contained to the record: a malformed model
+        reply must never abort a campaign that already produced records.
+        """
+        try:
+            return _generate_and_write_unsafe(record_id)
+        except Exception as e:  # noqa: BLE001 - per-record isolation
+            logger.exception(f"[{record_id}] unexpected failure: {e}")
+            _reject_sink({"id": record_id, "stage": "pipeline",
+                          "reason": "unexpected_error", "detail": str(e)[:500],
+                          "attempts": 0, "scenario": [], "last_text": "",
+                          "timestamp": ""})
+            return False
+
+    def _generate_and_write_unsafe(record_id: str) -> bool:
         """Generate one record and append it to the JSONL files (thread-safe)."""
         result = generate_complaint(
             client, record_id,
@@ -552,6 +802,8 @@ def generate_dataset(
             validation_log=validation_log,
             reject_sink=_reject_sink,
             conversation_sink=_conversation_sink,
+            provenance=provenance,
+            rng=_record_rng(seed, record_id),
         )
         if result is None:
             logger.warning(f"[{record_id}] Generation failed")
@@ -606,6 +858,37 @@ def generate_dataset(
     from collections import Counter
     validation_counts = Counter(validation_log)
 
+    # Campaign manifest: what a future reader needs to reproduce or audit the
+    # run without guessing (model, seed, prompts, config and counts). It keeps
+    # one entry per pass, so a resumed campaign shows how the corpus was built.
+    skipped_existing = len(existing_ids)
+    manifest_path = Path(output_dir) / "manifest.json"
+    manifest = _read_manifest(manifest_path)
+    if not resume:
+        # A fresh campaign truncates the corpus, so previous passes describe
+        # records that no longer exist.
+        manifest["runs"] = []
+    manifest.update({
+        "code_version": _code_version(),
+        "python": sys.version.split()[0],
+        "sampling": {"seed": seed,
+                     "policy": "per-record Random(seed:record_id)" if seed is not None
+                     else "global RNG (not reproducible)",
+                     "reproduces": "scenario and persona, not the model text"},
+        "provenance": provenance or {},
+    })
+    manifest.setdefault("runs", []).append({
+        "generated_at": _now_iso(),
+        "plan": {"start_id": start_id, "num_records": num_records,
+                 "resume": resume, "workers": num_workers},
+        "counts": {"generated": max(0, generated - skipped_existing),
+                   "skipped_existing": skipped_existing, "failed": failed},
+    })
+    try:
+        _write_text_atomic(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False))
+    except OSError as e:  # a read-only output dir must not fail the run
+        logger.warning(f"manifest not written to {manifest_path}: {e}")
+
     return {
         "generated": generated,
         "failed": failed,
@@ -614,6 +897,7 @@ def generate_dataset(
         "raw_path": str(raw_path),
         "ground_truth_path": str(ground_truth_path),
         "metadata_path": str(metadata_path),
+        "manifest_path": str(manifest_path),
         "validation": dict(validation_counts) if validate else None,
     }
 
@@ -630,64 +914,111 @@ def merge_outputs(
 ) -> dict:
     """
     Merge per-model output directories into final <output_dir>/<raw_subdir>/.
+
+    Records are deduplicated by id (first occurrence wins) so a re-plan that
+    reassigns id ranges cannot silently duplicate the corpus, and the result is
+    written atomically: a failed merge never truncates a previous good merge.
     """
     raw_out = Path(output_dir) / raw_subdir
-    raw_out.mkdir(parents=True, exist_ok=True)
+    model_dirs = [(d, Path(output_dir) / d / raw_subdir) for d in (batch_dirs or [])]
+    present = [(name, path) for name, path in model_dirs if path.is_dir()]
+    if not present:
+        raise FileNotFoundError(
+            f"merge: no model output found under {output_dir} "
+            f"(looked for {', '.join(n for n, _ in model_dirs) or 'no model'})"
+        )
+    missing = [name for name, path in model_dirs if not path.is_dir()]
+    if missing:
+        logger.warning(f"merge: model directories not found, skipped: {', '.join(missing)}")
 
-    merged_complaints = []
-    merged_ground_truth = []
-    merged_metadata = []
+    merged: dict[str, list[dict]] = {
+        complaints_file: [], ground_truth_file: [], metadata_file: []}
+    seen: dict[str, set[str]] = {name: set() for name in merged}
+    key_of = {complaints_file: "id", ground_truth_file: "complaint_id",
+              metadata_file: "complaint_id"}
 
-    for model_dir in (batch_dirs or []):
-        model_path = Path(output_dir) / model_dir / raw_subdir
-
-        for fname, merged in [
-            (complaints_file, merged_complaints),
-            (ground_truth_file, merged_ground_truth),
-            (metadata_file, merged_metadata),
-        ]:
+    for _model_name, model_path in present:
+        for fname in merged:
             fpath = model_path / fname
-            if fpath.exists():
-                with open(fpath, encoding="utf-8") as f:
-                    for line in f:
-                        if line.strip():
-                            merged.append(json.loads(line))
+            if not fpath.exists():
+                continue
+            key = key_of[fname]
+            for line in fpath.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    logger.warning(f"merge: unreadable line in {fpath}, skipped")
+                    continue
+                record_id = str(record.get(key, ""))
+                if record_id in seen[fname]:
+                    logger.warning(f"merge: duplicate {key} {record_id} in {fpath}, skipped")
+                    continue
+                seen[fname].add(record_id)
+                merged[fname].append(record)
 
-    def _id_num(rec: dict) -> int:
-        try:
-            return int(rec.get("id", rec.get("complaint_id", "Q0")).lstrip("Q"))
-        except (ValueError, AttributeError):
-            return 0
-
-    merged_complaints.sort(key=_id_num)
-    merged_ground_truth.sort(key=_id_num)
-    merged_metadata.sort(key=_id_num)
+    for fname in merged:
+        merged[fname].sort(key=_id_num)
 
     complaints_path = raw_out / complaints_file
     ground_truth_path = raw_out / ground_truth_file
     metadata_path = raw_out / metadata_file
 
-    with open(complaints_path, "w", encoding="utf-8") as f:
-        for c in merged_complaints:
-            f.write(json.dumps(c, ensure_ascii=False) + "\n")
+    raw_out.mkdir(parents=True, exist_ok=True)
+    # Stage the three files first and only then swap them in, so a failure while
+    # writing leaves the previous corpus untouched.
+    staged = []
+    for target, records in ((complaints_path, merged[complaints_file]),
+                            (ground_truth_path, merged[ground_truth_file]),
+                            (metadata_path, merged[metadata_file])):
+        tmp = target.with_name(target.name + ".staged")
+        with open(tmp, "w", encoding="utf-8") as f:
+            for record in records:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        staged.append((tmp, target))
+    for tmp, target in staged:
+        os.replace(tmp, target)
 
-    with open(ground_truth_path, "w", encoding="utf-8") as f:
-        for g in merged_ground_truth:
-            f.write(json.dumps(g, ensure_ascii=False) + "\n")
+    # Carry the per-model manifests next to the merged corpus so the reader of
+    # `raw/` can still tell how each voice was produced.
+    manifests = {}
+    for model_name, model_path in present:
+        source = model_path.parent / "manifest.json"
+        if source.is_file():
+            manifests[model_name] = _read_manifest(source)
+    if manifests:
+        _write_text_atomic(raw_out / "manifest.json",
+                           json.dumps(manifests, indent=2, ensure_ascii=False))
 
-    with open(metadata_path, "w", encoding="utf-8") as f:
-        for m in merged_metadata:
-            f.write(json.dumps(m, ensure_ascii=False) + "\n")
+    counts = {name: len(records) for name, records in merged.items()}
+    if len(set(counts.values())) > 1:
+        logger.error(f"merge: the three files disagree in length: {counts}")
+    else:
+        logger.info(f"Merged {counts[complaints_file]} records → {complaints_path}")
 
-    logger.info(f"Merged {len(merged_complaints)} complaints → {complaints_path}")
-    logger.info(f"Merged {len(merged_ground_truth)} ground_truth → {ground_truth_path}")
-    logger.info(f"Merged {len(merged_metadata)} metadata → {metadata_path}")
+    # Lengths can match while the ids differ (a record from one model paired with
+    # another model's ground truth); compare the id sets too.
+    complaint_set = seen[complaints_file]
+    aligned = all(seen[name] == complaint_set
+                  for name in (ground_truth_file, metadata_file))
+    if not aligned:
+        logger.error("merge: the three files do not describe the same identifiers")
 
     return {
-        "complaints": len(merged_complaints),
-        "ground_truth": len(merged_ground_truth),
-        "metadata": len(merged_metadata),
+        "complaints": counts[complaints_file],
+        "ground_truth": counts[ground_truth_file],
+        "metadata": counts[metadata_file],
         "complaints_path": str(complaints_path),
         "ground_truth_path": str(ground_truth_path),
         "metadata_path": str(metadata_path),
     }
+
+
+def _id_num(rec: dict) -> int:
+    try:
+        return int(str(rec.get("id", rec.get("complaint_id", "Q0"))).lstrip("Q"))
+    except (ValueError, AttributeError):
+        return 0

@@ -47,6 +47,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from src.config import (get_logging_config,
                         get_config, get_extraction_config, get_paths,
                         get_extraction_model_params,
+                        get_extraction_temperature,
                         get_extraction_json_schema)
 from src.llm import LLMClient
 from src.pipeline import extract_dataset
@@ -93,7 +94,7 @@ def cmd_extract(args):
     client = LLMClient(
         base_url=model_cfg["base_url"],
         model=model_cfg["model"],
-        temperature=ext_cfg["temperature"],
+        temperature=get_extraction_temperature(ext_cfg, model_cfg, config, model_name),
         timeout=ext_cfg["timeout"],
         max_retries=ext_cfg["max_retries"],
         retry_delay=ext_cfg["retry_delay"],
@@ -131,7 +132,10 @@ def cmd_extract(args):
     )
 
     print(f"\n{'=' * 55}")
-    print(f"Extraction complete!")
+    if stats.get("input_missing"):
+        print("Input complaints file not found — nothing extracted.")
+    else:
+        print("Extraction complete!")
     print(f"  Extracted:  {stats['extracted']}")
     print(f"  Failed:     {stats['failed']}")
     print(f"  Skipped:    {stats['skipped']}")
@@ -142,6 +146,13 @@ def cmd_extract(args):
     if client._stats.get("errors") or client._stats.get("load_waits"):
         print(f"  ⚠ errors absorbed: {client._stats['errors']}  "
               f"(load waits: {client._stats['load_waits']})")
+
+    # Exit codes: 2 = input missing, 1 = every pending record failed, 0 otherwise
+    # (a fully resumed run produces nothing but is a success).
+    if stats.get("input_missing"):
+        sys.exit(2)
+    if stats["failed"] > 0 and stats["extracted"] == 0:
+        sys.exit(1)
 
 
 def main():

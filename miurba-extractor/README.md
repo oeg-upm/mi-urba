@@ -63,13 +63,23 @@ comentados en `config/config.yaml`.
 | Clave | Función | Default |
 |---|---|---|
 | `model` | **Obligatorio.** Modelo extractor (clave de `models:`) | — |
-| `temperature` | Temperatura de extracción | `0.2` |
+| `temperature` | Temperatura de extracción; si no se declara, se usa la del modelo (`models.<nombre>.temperature`) | `0.2` |
 | `default_output_dir` | Base de rutas; `null` → subdirectorios de `paths:` del propio extractor | `null` |
 | `raw_dir` / `annotated_dir` | Directorios explícitos | `null` → `<base>/<subdir de paths:>` |
-| `resume` | Saltar quejas ya extraídas | `true` |
+| `resume` | Saltar quejas ya extraídas y podar las extracciones cuyo `complaint_id` ya no existe en el corpus de entrada | `true` |
 | `timeout`, `max_retries`, `retry_delay` | Cliente LLM | `300`, `3`, `5.0` |
 | `model_load_wait` | Paciencia (s) con modelos en frío; `null` = off | `null` |
 | `workers` | Extracción en paralelo | `1` |
+| `constrain_vocabulary` | Restringir categoría/subcategoría y elementos afectados al vocabulario de la taxonomía (modo cerrado) | `false` |
+
+### Modo cerrado y modo abierto
+
+El schema con el que se valida localmente siempre impone los enums de `risks`,
+`urgency_levels` y `location_zones`. Los campos de clasificación (categoría y
+elementos afectados) son libres por defecto (modo abierto); con
+`constrain_vocabulary: true` el schema los restringe a la taxonomía (modo
+cerrado), de modo que el servidor y la validación local rechazan cualquier
+etiqueta que no exista en el vocabulario.
 
 ### `models:` — salida estructurada
 
@@ -83,6 +93,25 @@ comentados en `config/config.yaml`.
 
 Con `json_schema`, `cli.py` carga el schema y lo envía en cada petición.
 Recuerda: la validación final en local se aplica en todos los modos.
+
+## Rechazos y reanudación
+
+Los registros que fallan (JSON inválido, salida no conforme al schema, caída
+del modelo) se cuentan como fallidos y quedan auditados en `rejected.jsonl`,
+con su motivo. Un fallo inesperado en un registro no aborta la ejecución.
+
+Al reanudar, las extracciones cuyo `complaint_id` ya no existe en el corpus de
+entrada se descartan; si el corpus de entrada está vacío no se poda nada.
+
+Limitación conocida: la reanudación se basa en el identificador. Si un registro
+se regenera con otro texto manteniendo el mismo `id`, la extracción anterior se
+conserva y queda desalineada. El corpus no guarda una huella del texto de
+origen; hasta que la haya, regenerar el corpus exige vaciar `extractions.jsonl`
+(`resume: false`).
+
+Códigos de salida: `2` si falta el fichero de entrada, `1` si todos los
+registros pendientes fallaron, `0` en cualquier otro caso (incluida una
+reanudación en la que ya estaba todo extraído).
 
 ## Requisitos del endpoint
 

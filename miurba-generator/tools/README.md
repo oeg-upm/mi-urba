@@ -22,6 +22,37 @@ python tools/judge_eval.py --judge qwen3.5-9b-awq --base-url http://host:9292 \
   --eval-dir /ruta/al/archivo/eval --tag prueba
 ```
 
+### Estructura que esperan los scripts
+
+`analyse_smoke.py` recibe el directorio de **una campaña** y lee un `raw/` por modelo:
+
+```
+<run>/
+└── <modelo>/
+    └── raw/
+        ├── complaints.jsonl
+        ├── rejected.jsonl        (opcional)
+        └── conversations.jsonl
+```
+
+`build_judge_bench.py` y `judge_eval.py` reciben la **raíz de evaluación** y buscan
+`results/` dentro de ella:
+
+```
+<eval-dir>/
+├── results/
+│   └── <campaña>/
+│       └── <modelo>/raw/
+│           └── conversations.jsonl
+└── judge_bench/                  (lo crea build_judge_bench.py)
+    ├── cases.jsonl
+    ├── labels_hidden.jsonl
+    └── batches/
+```
+
+`dump_prompt_golden.py` funciona sin endpoint ni `.env`: solo renderiza plantillas y
+escribe el fixture.
+
 ## Retirados
 
 `judge_bench.py` y `calibrate_judge.py` se eliminaron: el primero quedó cubierto por

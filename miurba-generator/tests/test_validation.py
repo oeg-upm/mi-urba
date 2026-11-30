@@ -109,13 +109,13 @@ def fake_env(monkeypatch, tmp_path):
     scenario = {"category": "cubierta", "subcategory": "tejas",
                 "location_zone": "exterior", "location_detail": "azotea",
                 "urgency": "alta", "affected_elements": [], "risks": ["ninguno"]}
-    monkeypatch.setattr(pl, "sample_scenario", lambda: dict(scenario))
-    monkeypatch.setattr(pl, "should_be_multi_problem", lambda: False)
-    monkeypatch.setattr(pl, "sample_community", lambda: {
-        "name": "X", "type": "bloque", "num_viviendas": 10, "year": 2000,
+    monkeypatch.setattr(pl, "sample_scenario", lambda *a, **k: dict(scenario))
+    monkeypatch.setattr(pl, "should_be_multi_problem", lambda *a, **k: False)
+    monkeypatch.setattr(pl, "sample_community", lambda *a, **k: {
+        "id": "C001", "name": "X", "type": "bloque", "num_viviendas": 10, "year": 2000,
         "has_elevator": False, "has_pool": False, "has_garage": False})
-    monkeypatch.setattr(pl, "sample_persona", lambda: None)
-    monkeypatch.setattr(pl, "sample_modifier", lambda: None)
+    monkeypatch.setattr(pl, "sample_persona", lambda *a, **k: None)
+    monkeypatch.setattr(pl, "sample_modifier", lambda *a, **k: None)
     monkeypatch.setattr(pl, "build_generation_prompt", lambda **kw: [
         {"role": "user", "content": "stub"}])
     return pl
@@ -187,7 +187,7 @@ def test_generation_accepted_when_judge_valid(fake_env):
     assert gen.calls == 1 and judge.calls == 1
 
 
-def test_regenerates_on_invalid_verdict_keeps_last(fake_env):
+def test_regenerates_until_a_candidate_is_accepted(fake_env):
     pl = fake_env
     gen = _gen_client(["Q999_1.png esto es un texto contaminado con nombre de archivo interno y más contenido para superar el límite de longitud establecido", CLEAN_TEXT])
     judge = JudgeClient([{"valid": False, "issues": ["urgency"]},

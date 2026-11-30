@@ -26,7 +26,8 @@ def format_affected_elements(p: dict) -> str:
     elems = p.get("affected_elements") or []
     if not elems:
         return ""
-    strs = [f"la {_natural(e['principal'])} ({_natural(e['subcategory'])})" for e in elems]
+    strs = [f"{_natural(e['principal'])} ({_natural(e['subcategory'])})"
+            for e in elems]
     return f"\n     Elementos dañados además: {', '.join(strs)}"
 
 
@@ -96,7 +97,7 @@ def build_generation_prompt(
     # JSON template — only user_text and timestamp
     json_template = {
         "user_text": "<lo que escribe/dice el vecino>",
-        "timestamp": "<ISO8601 realista>",
+        "timestamp": "<ISO8601 con zona, p. ej. 2024-03-15T11:23:47+01:00>",
     }
 
     # Persona conditioning
