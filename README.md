@@ -8,7 +8,7 @@ Dos herramientas independientes sobre contratos compartidos:
 - **`miurba-extractor/`** — extrae estructura de quejas reales o sintéticas
   (texto) con un LLM, conforme a un JSON Schema.
 
-La raíz del repo solo contiene **contratos**: los JSON Schema de datos y el
+La raíz del repo solo contiene **contratos**: los JSON Schema de datos (queja, extracción y metadatos de generación) y el
 vocabulario de dominio (`schemas/taxonomy.yaml`). Cada subproyecto posee su
 propio `config/` con su config por defecto y ejemplos.
 
@@ -195,8 +195,14 @@ Ejecuta `pytest` **dentro** de cada subproyecto (los paquetes `src` son
 independientes y colisionan si se lanzan desde la raíz):
 
 ```bash
-cd miurba-generator && python -m pytest tests/
-cd miurba-extractor && python -m pytest tests/
+# desde la raíz del repo
+cd miurba-generator
+pip install -r requirements-dev.txt
+python -m pytest tests/
+
+cd ../miurba-extractor
+pip install -r requirements-dev.txt
+python -m pytest tests/
 ```
 
 No requieren red.

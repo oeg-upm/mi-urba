@@ -58,7 +58,7 @@
     "provenance": {
       "type": "object",
       "description": "Traceability of the record: which model, prompt and configuration produced it",
-      "required": ["model", "seed", "config_hash"],
+      "required": ["model"],
       "properties": {
         "model": {
           "type": "string",
@@ -73,8 +73,8 @@
           "description": "Campaign base seed (null when non-deterministic)"
         },
         "config_hash": {
-          "type": "string",
-          "description": "SHA-256 of the effective config after the taxonomy merge"
+          "type": ["string", "null"],
+          "description": "SHA-256 of the effective config after the taxonomy merge (null when not recorded)"
         },
         "prompt_fingerprints": {
           "type": "object",
