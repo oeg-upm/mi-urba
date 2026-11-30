@@ -8,7 +8,7 @@ Dos herramientas independientes sobre contratos compartidos:
 - **`miurba-extractor/`** — extrae estructura de quejas reales o sintéticas
   (texto) con un LLM, conforme a un JSON Schema.
 
-La raíz del repo solo contiene **contratos**: los JSON Schema de datos y el
+La raíz del repo solo contiene **contratos**: los JSON Schema de datos (queja, extracción y metadatos de generación) y el
 vocabulario de dominio (`schemas/taxonomy.yaml`). Cada subproyecto posee su
 propio `config/` con su config por defecto y ejemplos.
 
@@ -19,6 +19,7 @@ mi-urba/
 ├── schemas/                     # contratos compartidos
 │   ├── complaint_schema.json
 │   ├── extraction_schema.json
+│   ├── metadata_schema.json
 │   └── taxonomy.yaml            # vocabulario de dominio (taxonomías, personas, pesos)
 ├── miurba-generator/
 │   ├── cli.py                   # generate, merge
