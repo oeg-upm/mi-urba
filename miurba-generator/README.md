@@ -37,6 +37,14 @@ variables genéricas `OPENAI_API_ENDPOINT`, `OPENAI_API_MODEL` y
 `OPENAI_API_KEY` (en `miurba-generator/.env`, copia `.env.example`); los ids
 `your-*-model` de los ejemplos smoke/corpus son placeholders a sustituir.
 
+## Códigos de salida
+
+| Código | Cuándo |
+|---|---|
+| `0` | La ejecución termina sin incidencias |
+| `1` | `generate` no generó ningún registro |
+| `2` | `merge` no encontró ningún directorio de modelo que fusionar |
+
 ## Salida
 
 | Fichero | Contenido |
@@ -51,10 +59,10 @@ variables genéricas `OPENAI_API_ENDPOINT`, `OPENAI_API_MODEL` y
 `rejected.jsonl` y `conversations.jsonl` se escriben **por modelo** y no se
 fusionan en `raw/`: son material de auditoría, no parte del corpus.
 
-`merge` deduplica por identificador (gana la primera aparición), escribe de
-forma atómica (un merge fallido no trunca el corpus anterior), avisa si los tres
-ficheros difieren en longitud y termina con código `2` si no encuentra ningún
-directorio de modelo que fusionar.
+`merge` deduplica por identificador (gana la primera aparición), prepara los
+tres ficheros en `.staged` con `fsync` y los reemplaza al final (un merge
+fallido no trunca el corpus anterior) y avisa si los tres ficheros difieren en
+longitud o en identificadores.
 
 Cada registro se valida contra `schemas/complaint_schema.json`,
 `schemas/extraction_schema.json` y `schemas/metadata_schema.json` antes de
